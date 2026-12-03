@@ -1,0 +1,58 @@
+[package]
+name = "pc_share"
+version = "0.0.1"
+license = "MIT"
+repository = "https://github.com/kronus-ho/pc_share"
+edition = "2024"
+description = "局域网内 Windows 与 macOS 之间共享剪贴板（文本、图片、文件、目录），粘贴时才传输"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = "3.7.0"
+bincode = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+directories = "6.0.0"
+eframe = "0.37.0"
+env_logger = "0.11.12"
+gethostname = "1.1.0"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "tiff"] }
+log = "0.4.35"
+mdns-sd = "0.22.0"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+snow = "0.10.2"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.20"
+walkdir = "2.5.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101.0"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSData", "NSURL", "NSError", "NSOperation", "NSObject"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSPasteboard", "NSPasteboardItem", "NSFilePromiseProvider"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

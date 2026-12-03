@@ -1,0 +1,199 @@
+//! 传输协议：TCP 上先做 Noise XX 握手（双向认证 + 加密），之后传输带长度前缀的 bincode 消息。
+//!
+//! 线路格式：每个 Noise 帧为 `[u16 长度][密文]`。明文流是若干条 `[u32 长度][bincode 消息]`，
+//! 一条消息可以跨多个帧。
+
+use anyhow::{Context, Result, anyhow, bail};
+use bincode::Options;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+/// 协议版本。不兼容的修改要改这里：版本不同的两端握手会直接失败，不会互相发错消息。
+const PROLOGUE: &[u8] = b"pc_share/2";
+const MAX_NOISE_FRAME: usize = 65535;
+const TAG_LEN: usize = 16;
+const MAX_PLAIN_FRAME: usize = MAX_NOISE_FRAME - TAG_LEN;
+/// 单条消息上限，防止对端让我们分配过多内存。
+pub const MAX_MSG: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FileEntry {
+    /// 相对路径，用 `/` 分隔；第一段是被复制的顶层文件/目录名。
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// 复制时发出的“通告”，只描述内容，不带数据。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Offer {
+    Image { width: u32, height: u32 },
+    /// 只有顶层条目（不遍历目录），目录的 size 为 0。
+    Files { items: Vec<FileEntry> },
+}
+
+/// 复制只发通告；粘贴时接收方才发 `Get*`/`ReadFile` 请求拉取数据。
+/// 请求编号 `req` 由请求方分配，响应都带同一个 `req`。
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Msg {
+    /// `interactive = false` 表示这是后台自动重连，如果需要配对就直接放弃，不弹窗打扰用户。
+    Hello { name: String, os: String, trusts_you: bool, interactive: bool },
+    /// 数字比对的结果：true = 用户确认两边数字一致。
+    PairConfirm(bool),
+    Ping,
+    /// 文本很小，复制时直接发送。
+    ClipText { text: String },
+    ClipOffer { id: u64, offer: Offer },
+    /// 响应：若干 `Data` + `DataEnd`（PNG），或 `ReqError`。
+    GetImage { req: u64, id: u64 },
+    /// 响应：`Manifest` 或 `ReqError`。
+    GetManifest { req: u64, id: u64 },
+    /// 读取清单中第 `index` 个文件的一段。响应：若干 `Data` + `DataEnd`，或 `ReqError`。
+    ReadFile { req: u64, id: u64, index: u32, offset: u64, len: u32 },
+    Manifest { req: u64, entries: Vec<FileEntry>, total: u64 },
+    /// 图片响应的第一条，告知总大小以便显示进度。
+    DataStart { req: u64, size: u64 },
+    Data {
+        req: u64,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    DataEnd { req: u64 },
+    ReqError { req: u64, reason: String },
+    CancelReq { req: u64 },
+}
+
+fn codec() -> impl Options {
+    bincode::DefaultOptions::new().with_limit(MAX_MSG as u64)
+}
+
+pub struct Handshake {
+    pub remote_static: Vec<u8>,
+    pub hash: Vec<u8>,
+    pub transport: snow::TransportState,
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Result<()> {
+    w.write_u16(data.len() as u16).await?;
+    w.write_all(data).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+async fn read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R, buf: &mut Vec<u8>) -> Result<()> {
+    let len = r.read_u16().await? as usize;
+    buf.resize(len, 0);
+    r.read_exact(buf).await?;
+    Ok(())
+}
+
+pub async fn handshake(stream: &mut TcpStream, private_key: &[u8], initiator: bool) -> Result<Handshake> {
+    let builder = snow::Builder::new(NOISE_PARAMS.parse()?)
+        .local_private_key(private_key)?
+        .prologue(PROLOGUE)?;
+    let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
+    let mut out = vec![0u8; MAX_NOISE_FRAME];
+    let mut frame = Vec::new();
+    let mut payload = vec![0u8; MAX_NOISE_FRAME];
+
+    // XX: -> e ; <- e, ee, s, es ; -> s, se
+    if initiator {
+        let n = hs.write_message(&[], &mut out)?;
+        write_frame(stream, &out[..n]).await?;
+        read_frame(stream, &mut frame).await?;
+        hs.read_message(&frame, &mut payload)?;
+        let n = hs.write_message(&[], &mut out)?;
+        write_frame(stream, &out[..n]).await?;
+    } else {
+        read_frame(stream, &mut frame).await?;
+        hs.read_message(&frame, &mut payload)?;
+        let n = hs.write_message(&[], &mut out)?;
+        write_frame(stream, &out[..n]).await?;
+        read_frame(stream, &mut frame).await?;
+        hs.read_message(&frame, &mut payload)?;
+    }
+    let remote_static = hs.get_remote_static().ok_or_else(|| anyhow!("对方没有提供身份公钥"))?.to_vec();
+    let hash = hs.get_handshake_hash().to_vec();
+    let transport = hs.into_transport_mode()?;
+    Ok(Handshake { remote_static, hash, transport })
+}
+
+/// 由握手哈希推导 6 位验证码。中间人无法让两端握手哈希相同，所以两边数字一致即说明没有被劫持。
+pub fn short_code(handshake_hash: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pc_share pairing code");
+    h.update(handshake_hash);
+    let d = h.finalize();
+    let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 1_000_000;
+    format!("{:03} {:03}", n / 1000, n % 1000)
+}
+
+pub fn split(stream: TcpStream, transport: snow::TransportState) -> (SecureReader, SecureWriter) {
+    let t = Arc::new(Mutex::new(transport));
+    let (r, w) = stream.into_split();
+    (
+        SecureReader { r: BufReader::with_capacity(256 * 1024, r), t: t.clone(), frame: Vec::new(), dec: vec![0u8; MAX_NOISE_FRAME], plain: Vec::new() },
+        SecureWriter { w: BufWriter::with_capacity(256 * 1024, w), t, buf: vec![0u8; MAX_NOISE_FRAME] },
+    )
+}
+
+pub struct SecureWriter {
+    w: BufWriter<OwnedWriteHalf>,
+    t: Arc<Mutex<snow::TransportState>>,
+    buf: Vec<u8>,
+}
+
+impl SecureWriter {
+    pub async fn send(&mut self, msg: &Msg) -> Result<()> {
+        let body = codec().serialize(msg)?;
+        let mut plain = Vec::with_capacity(body.len() + 4);
+        plain.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        plain.extend_from_slice(&body);
+        for chunk in plain.chunks(MAX_PLAIN_FRAME) {
+            let n = self.t.lock().unwrap().write_message(chunk, &mut self.buf)?;
+            self.w.write_u16(n as u16).await?;
+            self.w.write_all(&self.buf[..n]).await?;
+        }
+        self.w.flush().await?;
+        Ok(())
+    }
+}
+
+pub struct SecureReader {
+    r: BufReader<OwnedReadHalf>,
+    t: Arc<Mutex<snow::TransportState>>,
+    frame: Vec<u8>,
+    dec: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl SecureReader {
+    async fn fill(&mut self) -> Result<()> {
+        read_frame(&mut self.r, &mut self.frame).await?;
+        let n = self.t.lock().unwrap().read_message(&self.frame, &mut self.dec).context("解密失败")?;
+        self.plain.extend_from_slice(&self.dec[..n]);
+        Ok(())
+    }
+
+    /// 不是取消安全的：只能在独立任务里循环调用。
+    pub async fn recv(&mut self) -> Result<Msg> {
+        while self.plain.len() < 4 {
+            self.fill().await?;
+        }
+        let len = u32::from_be_bytes(self.plain[..4].try_into().unwrap()) as usize;
+        if len > MAX_MSG {
+            bail!("消息过大: {len} 字节");
+        }
+        while self.plain.len() < 4 + len {
+            self.fill().await?;
+        }
+        let msg = codec().deserialize(&self.plain[4..4 + len])?;
+        self.plain.drain(..4 + len);
+        Ok(msg)
+    }
+}
