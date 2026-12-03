@@ -14,17 +14,83 @@ pub struct App {
     shared: Arc<Mutex<Shared>>,
     cmd: UnboundedSender<Command>,
     manual_addr: String,
+    shown_health: Option<Health>,
+    shown_title: String,
+    told_hidden: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Mutex<Shared>>, cmd: UnboundedSender<Command>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Arc<Mutex<Shared>>,
+        cmd: UnboundedSender<Command>,
+        quit: crate::tray::QuitFn,
+    ) -> Self {
         install_cjk_font(&cc.egui_ctx);
-        App { shared, cmd, manual_addr: String::new() }
+        crate::tray::start(&cc.egui_ctx, shared.clone(), quit);
+        App { shared, cmd, manual_addr: String::new(), shown_health: None, shown_title: String::new(), told_hidden: false }
     }
 
     fn send(&self, c: Command) {
         let _ = self.cmd.send(c);
     }
+}
+
+pub fn window_icon(h: Health) -> egui::IconData {
+    const SIZE: u32 = 64;
+    egui::IconData { rgba: crate::tray::icon_rgba(h, SIZE), width: SIZE, height: SIZE }
+}
+
+fn health_color(h: Health) -> Color32 {
+    let [r, g, b] = crate::tray::color(h);
+    Color32::from_rgb(r, g, b)
+}
+
+/// 页面顶部的连接状态条：大圆点 + 状态文字，每台已配对设备一行。
+fn status_banner(ui: &mut egui::Ui, sum: &LinkSummary, cmd: &UnboundedSender<Command>) {
+    let col = health_color(sum.health);
+    let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.5, col))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 10.0, col);
+                if sum.health == Health::Good {
+                    // 正常时圆点外加一圈“呼吸”光环，一眼能看出连接是活的。
+                    let t = ui.input(|i| i.time) as f32;
+                    let a = ((t * 2.0).sin() * 0.5 + 0.5) * 120.0;
+                    ui.painter().circle_stroke(
+                        rect.center(),
+                        10.5 + (t * 2.0).sin().abs() * 1.5,
+                        egui::Stroke::new(2.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a as u8)),
+                    );
+                }
+                ui.label(RichText::new(&sum.text).size(18.0).strong().color(col));
+                if sum.links.iter().any(|l| l.health == Health::Down) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("立即重连").clicked() {
+                            let _ = cmd.send(Command::ReconnectNow);
+                        }
+                    });
+                }
+            });
+            if sum.health == Health::NoPeers {
+                ui.label(RichText::new("在左侧“局域网设备”里点对方的“配对”，配对后会一直保持连接。").weak());
+            }
+            for l in &sum.links {
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    ui.label(RichText::new("●").color(health_color(l.health)));
+                    ui.label(RichText::new(&l.name).strong());
+                    ui.label(RichText::new(&l.detail).weak());
+                });
+            }
+        });
 }
 
 /// 加载系统中文字体作为后备字体，避免中文显示成方块。
@@ -65,10 +131,34 @@ fn os_label(os: &str) -> &str {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
+        crate::tray::set_main_window(frame);
         let shared = self.shared.clone();
         let mut s = shared.lock().unwrap();
+        let summary = s.link_summary();
+
+        // 关闭窗口时缩到托盘，继续保持连接；从托盘菜单退出。
+        if ui.ctx().input(|i| i.viewport().close_requested()) && crate::tray::available() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::tray::hide_window();
+            if !self.told_hidden {
+                self.told_hidden = true;
+                let place = if cfg!(target_os = "macos") { "菜单栏" } else { "任务栏右下角" };
+                s.log(format!("窗口已隐藏，程序仍在后台保持连接。点{place}的 PC Share 图标可以重新打开或退出"));
+            }
+        }
+
+        // 窗口标题和任务栏图标也跟着连接状态变。
+        let title = format!("PC Share — {}", summary.text);
+        if title != self.shown_title {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
+        if self.shown_health != Some(summary.health) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(window_icon(summary.health)))));
+            self.shown_health = Some(summary.health);
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -102,6 +192,8 @@ impl eframe::App for App {
                 }
             });
             ui.add_space(4.0);
+            status_banner(ui, &summary, &self.cmd);
+            ui.add_space(6.0);
         });
 
         egui::Panel::bottom("logs").resizable(true).default_size(110.0).show(ui, |ui| {
@@ -155,12 +247,8 @@ impl eframe::App for App {
                 }
                 for (id, name) in &s.trusted {
                     ui.horizontal(|ui| {
-                        let dot = if s.connected.contains_key(id) {
-                            RichText::new("●").color(GREEN)
-                        } else {
-                            RichText::new("○").weak()
-                        };
-                        ui.label(dot);
+                        let h = summary.links.iter().find(|l| &l.id == id).map_or(Health::Down, |l| l.health);
+                        ui.label(RichText::new("●").color(health_color(h)));
                         ui.label(name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("取消配对").clicked() {

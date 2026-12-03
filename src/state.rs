@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct DiscoveredPeer {
@@ -17,6 +17,43 @@ pub struct ConnectedPeer {
     pub name: String,
     pub os: String,
     pub addr: SocketAddr,
+    pub since: Instant,
+    /// 最后一次收到对方任何消息的时间。
+    pub last_seen: Instant,
+    /// 最近一次心跳往返时间。
+    pub rtt_ms: Option<f64>,
+}
+
+/// 超过这么久没收到对方的消息，就认为连接不稳定（心跳每 5 秒一次）。
+pub const UNSTABLE_AFTER: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    /// 已连接，心跳正常。
+    Good,
+    /// 已连接，但最近没收到心跳。
+    Unstable,
+    /// 已配对但没连上，正在重连。
+    Down,
+    /// 还没有配对任何设备。
+    NoPeers,
+}
+
+/// 一个已配对设备的连接状态，供界面、窗口标题和托盘图标使用。
+#[derive(Clone, Debug)]
+pub struct PeerLink {
+    pub id: String,
+    pub name: String,
+    pub health: Health,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkSummary {
+    pub health: Health,
+    pub links: Vec<PeerLink>,
+    /// 一行文字，例如“已连接 MacBook（3 ms）”。
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +124,8 @@ pub struct Shared {
     pub connected: BTreeMap<String, ConnectedPeer>,
     pub trusted: Vec<(String, String)>,
     pub prompts: Vec<PairPrompt>,
+    /// 已配对设备最近一次连接失败的原因。
+    pub link_errors: BTreeMap<String, String>,
     pub remote: Option<RemoteInfo>,
     pub transfers: Vec<Transfer>,
     pub logs: VecDeque<String>,
@@ -106,6 +145,82 @@ impl Shared {
     pub fn transfer_mut(&mut self, peer_id: &str, id: u64, dir: Direction) -> Option<&mut Transfer> {
         self.transfers.iter_mut().rev().find(|t| t.id == id && t.dir == dir && t.peer_id == peer_id)
     }
+
+    pub fn link_summary(&self) -> LinkSummary {
+        let now = Instant::now();
+        let mut links = Vec::new();
+        for (id, name) in &self.trusted {
+            let link = match self.connected.get(id) {
+                Some(c) => {
+                    let quiet = now.duration_since(c.last_seen);
+                    if quiet > UNSTABLE_AFTER {
+                        PeerLink {
+                            id: id.clone(),
+                            name: c.name.clone(),
+                            health: Health::Unstable,
+                            detail: format!("{} 秒没有响应", quiet.as_secs()),
+                        }
+                    } else {
+                        let rtt = c.rtt_ms.map(|r| format!("{r:.0} ms · ")).unwrap_or_default();
+                        PeerLink {
+                            id: id.clone(),
+                            name: c.name.clone(),
+                            health: Health::Good,
+                            detail: format!("{rtt}已连接 {}", human_duration(now.duration_since(c.since))),
+                        }
+                    }
+                }
+                None => PeerLink {
+                    id: id.clone(),
+                    name: name.clone(),
+                    health: Health::Down,
+                    detail: match self.link_errors.get(id) {
+                        Some(e) => format!("未连接，正在重连（{e}）"),
+                        None => "未连接，正在重连".to_string(),
+                    },
+                },
+            };
+            links.push(link);
+        }
+        // 只要有一台连接正常就显示正常。
+        let health = if links.is_empty() {
+            Health::NoPeers
+        } else if links.iter().any(|l| l.health == Health::Good) {
+            Health::Good
+        } else if links.iter().any(|l| l.health == Health::Unstable) {
+            Health::Unstable
+        } else {
+            Health::Down
+        };
+        let names = |h: Health| links.iter().filter(|l| l.health == h).map(|l| l.name.as_str()).collect::<Vec<_>>().join("、");
+        let text = match health {
+            Health::Good => {
+                let rtt = self
+                    .connected
+                    .values()
+                    .filter_map(|c| c.rtt_ms)
+                    .fold(None, |m: Option<f64>, r| Some(m.map_or(r, |m| m.min(r))));
+                match rtt {
+                    Some(r) => format!("已连接 {}（{r:.0} ms）", names(Health::Good)),
+                    None => format!("已连接 {}", names(Health::Good)),
+                }
+            }
+            Health::Unstable => format!("与 {} 的连接不稳定", names(Health::Unstable)),
+            Health::Down => format!("未连接 {}，正在重连", names(Health::Down)),
+            Health::NoPeers => "尚未配对设备".to_string(),
+        };
+        LinkSummary { health, links, text }
+    }
+}
+
+pub fn human_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} 秒"),
+        60..3600 => format!("{} 分钟", s / 60),
+        3600..86400 => format!("{} 小时 {} 分钟", s / 3600, s % 3600 / 60),
+        _ => format!("{} 天 {} 小时", s / 86400, s % 86400 / 3600),
+    }
 }
 
 pub enum Command {
@@ -120,6 +235,8 @@ pub enum Command {
     SendClipboardNow,
     SetAutoSync(bool),
     SetMacFilePromise(bool),
+    /// 立即重连所有已配对但未连接的设备。
+    ReconnectNow,
 }
 
 pub fn human_bytes(n: u64) -> String {

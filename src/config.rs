@@ -9,6 +9,9 @@ pub struct TrustedPeer {
     /// 对方 Noise 静态公钥的十六进制，作为设备 ID。
     pub id: String,
     pub name: String,
+    /// 最后一次连上时对方的监听地址。mDNS 发现不了对方时用它重连。
+    #[serde(default)]
+    pub last_addr: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

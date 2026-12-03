@@ -1,6 +1,6 @@
 [package]
 name = "pc_share"
-version = "0.0.1"
+version = "0.0.2"
 license = "MIT"
 repository = "https://github.com/kronus-ho/pc_share"
 edition = "2024"
@@ -28,6 +28,10 @@ snow = "0.10.2"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = "0.7.20"
 walkdir = "2.5.1"
+raw-window-handle = "0.6.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.101.0"
@@ -51,7 +55,7 @@ objc2 = "0.6.5"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2-foundation = { version = "0.3.2", features = ["NSString", "NSArray", "NSData", "NSURL", "NSError", "NSOperation", "NSObject"] }
-objc2-app-kit = { version = "0.3.2", features = ["NSPasteboard", "NSPasteboardItem", "NSFilePromiseProvider"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSResponder", "NSPasteboard", "NSPasteboardItem", "NSFilePromiseProvider"] }
 
 [profile.release]
 opt-level = 3

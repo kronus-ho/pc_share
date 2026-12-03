@@ -14,7 +14,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// 协议版本。不兼容的修改要改这里：版本不同的两端握手会直接失败，不会互相发错消息。
-const PROLOGUE: &[u8] = b"pc_share/2";
+const PROLOGUE: &[u8] = b"pc_share/3";
 const MAX_NOISE_FRAME: usize = 65535;
 const TAG_LEN: usize = 16;
 const MAX_PLAIN_FRAME: usize = MAX_NOISE_FRAME - TAG_LEN;
@@ -42,10 +42,13 @@ pub enum Offer {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Msg {
     /// `interactive = false` 表示这是后台自动重连，如果需要配对就直接放弃，不弹窗打扰用户。
-    Hello { name: String, os: String, trusts_you: bool, interactive: bool },
+    /// `port` 是发送方的监听端口，对方据此记住重连地址。
+    Hello { name: String, os: String, trusts_you: bool, interactive: bool, port: u16 },
     /// 数字比对的结果：true = 用户确认两边数字一致。
     PairConfirm(bool),
-    Ping,
+    /// 心跳。`t` 是发送方的本地时间戳（微秒），对方原样放进 `Pong` 返回，用来计算延迟。
+    Ping { t: u64 },
+    Pong { t: u64 },
     /// 文本很小，复制时直接发送。
     ClipText { text: String },
     ClipOffer { id: u64, offer: Offer },

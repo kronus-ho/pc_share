@@ -7,6 +7,7 @@ mod discovery;
 mod net;
 mod proto;
 mod state;
+mod tray;
 mod ui;
 
 #[cfg(windows)]
@@ -46,17 +47,28 @@ fn main() -> Result<()> {
         });
     }
 
+    // 从托盘菜单退出：先清掉剪贴板里的占位（程序退出后它已无法提供数据），再结束进程。
+    let quit: tray::QuitFn = {
+        let clip = clip.clone();
+        Arc::new(move || {
+            let _ = clip.send(clipboard::ClipCmd::Shutdown);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::process::exit(0);
+        })
+    };
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("PC Share")
-            .with_inner_size([820.0, 600.0])
-            .with_min_inner_size([560.0, 420.0]),
+            .with_icon(ui::window_icon(state::Health::NoPeers))
+            .with_inner_size([820.0, 640.0])
+            .with_min_inner_size([560.0, 440.0]),
         ..Default::default()
     };
     let result = eframe::run_native(
         "PC Share",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, cmd_tx)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, cmd_tx, quit)))),
     );
     // 清掉剪贴板里的占位：程序退出后它已无法提供数据。
     let _ = clip.send(clipboard::ClipCmd::Shutdown);

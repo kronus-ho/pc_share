@@ -35,6 +35,15 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_TOP_ITEMS: usize = 10_000;
 const KEEP_PUBLISHED: usize = 4;
 const RESP_TIMEOUT: Duration = Duration::from_secs(30);
+/// 心跳间隔；超过 DEAD_AFTER 没收到任何消息就断开重连。
+const HEARTBEAT: Duration = Duration::from_secs(5);
+const DEAD_AFTER: Duration = Duration::from_secs(16);
+
+/// 进程内单调时钟（微秒），用于心跳往返计时。
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 struct ConnHandle {
     conn_id: u64,
@@ -98,7 +107,8 @@ pub struct Core {
     cfg: Mutex<Config>,
     conns: Mutex<HashMap<String, ConnHandle>>,
     connecting: Mutex<HashSet<String>>,
-    last_auto: Mutex<HashMap<String, Instant>>,
+    /// 每个已配对设备的重连退避：下次尝试时间、连续失败次数。
+    backoff: Mutex<HashMap<String, (Instant, u32)>>,
     pair_waiters: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     /// 所有进行中的传输：所属连接和取消令牌。
     active: Mutex<HashMap<TKey, (u64, CancellationToken)>>,
@@ -133,7 +143,7 @@ impl Core {
             cfg: Mutex::new(cfg),
             conns: Default::default(),
             connecting: Default::default(),
-            last_auto: Default::default(),
+            backoff: Default::default(),
             pair_waiters: Default::default(),
             active: Default::default(),
             published: Default::default(),
@@ -185,43 +195,83 @@ impl Core {
         });
         if new {
             self.log(format!("发现设备 {name}"));
+            // 已配对的设备重新出现（例如对方刚开机），立即重连，不等退避时间。
+            self.backoff.lock().unwrap().remove(&id);
             self.auto_connect();
         }
+    }
+
+    /// 对方的监听地址变了就记下来，mDNS 失效时用它重连。
+    fn remember_addr(&self, peer: &str, name: &str, addr: SocketAddr) {
+        let mut cfg = self.cfg.lock().unwrap();
+        let Some(t) = cfg.trusted.iter_mut().find(|t| t.id == peer) else { return };
+        let a = addr.to_string();
+        if t.last_addr.as_deref() == Some(a.as_str()) && t.name == name {
+            return;
+        }
+        t.last_addr = Some(a);
+        t.name = name.to_string();
+        if let Err(e) = cfg.save() {
+            log::warn!("保存配置失败: {e:#}");
+        }
+        drop(cfg);
+        self.sync_trusted_to_ui();
     }
 
     pub fn on_lost(&self, id: &str) {
         self.ui(|s| s.peers.remove(id));
     }
 
-    /// 对已配对、已发现但未连接的设备自动重连。id 小的一方先连，另一方稍后兜底。
+    /// 保持与所有已配对设备的长连接：没连上的就重连。
+    /// 地址来自 mDNS，发现不了时用上次记住的地址。失败后按 2、4、8、16、30 秒退避。
+    /// id 小的一方先连，另一方晚 3 秒，减少两边同时互连。
     fn auto_connect(self: &Arc<Self>) {
-        let peers: Vec<(String, Vec<SocketAddr>)> =
-            self.ui(|s| s.peers.iter().map(|(k, v)| (k.clone(), v.addrs.clone())).collect());
-        for (id, addrs) in peers {
-            if !self.is_trusted(&id) || self.conns.lock().unwrap().contains_key(&id) {
+        let trusted: Vec<(String, Option<String>)> =
+            self.cfg.lock().unwrap().trusted.iter().map(|t| (t.id.clone(), t.last_addr.clone())).collect();
+        let now = Instant::now();
+        for (id, last) in trusted {
+            if self.conns.lock().unwrap().contains_key(&id) || self.connecting.lock().unwrap().contains(&id) {
                 continue;
             }
-            let first = self.my_id < id;
-            let interval = Duration::from_secs(if first { 10 } else { 25 });
+            let mut addrs: Vec<SocketAddr> = self.ui(|s| s.peers.get(&id).map(|p| p.addrs.clone())).unwrap_or_default();
+            if let Some(a) = last.and_then(|a| a.parse::<SocketAddr>().ok()) {
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+            if addrs.is_empty() {
+                continue;
+            }
             {
-                let mut last = self.last_auto.lock().unwrap();
-                let now = Instant::now();
-                let due = match last.get(&id) {
-                    Some(t) => now.duration_since(*t) >= interval,
-                    None if first => true,
-                    None => {
-                        // 较大 id 的一方第一次延迟 8 秒，给对方先连的机会。
-                        last.insert(id.clone(), now - interval + Duration::from_secs(8));
-                        false
-                    }
-                };
-                if !due {
+                let mut bo = self.backoff.lock().unwrap();
+                let first_delay = if self.my_id < id { Duration::ZERO } else { Duration::from_secs(3) };
+                let entry = bo.entry(id.clone()).or_insert((now + first_delay, 0));
+                if now < entry.0 {
                     continue;
                 }
-                last.insert(id.clone(), now);
+                entry.1 = entry.1.saturating_add(1);
+                entry.0 = now + Duration::from_secs((1u64 << entry.1.min(5)).min(30));
             }
             self.spawn_connect(addrs, Some(id), true);
         }
+    }
+
+    fn set_link_error(&self, peer: &str, e: &anyhow::Error) {
+        let msg = format!("{e:#}");
+        let short = if msg.contains("需要重新配对") {
+            "对方已取消配对，请重新配对".to_string()
+        } else if msg.contains("10054") || msg.contains("reset") || msg.contains("强迫关闭") || msg.contains("early eof") || msg.contains("broken pipe") {
+            "对方已断开（可能退出了程序或网络中断）".to_string()
+        } else if msg.contains("心跳") {
+            "对方没有响应（可能进入睡眠或网络中断）".to_string()
+        } else if msg.contains("refused") || msg.contains("拒绝") || msg.contains("10061") {
+            "对方没有运行 PC Share".to_string()
+        } else if msg.contains("超时") || msg.contains("timed out") {
+            "连接超时".to_string()
+        } else {
+            msg.chars().take(60).collect()
+        };
+        self.ui(|s| s.link_errors.insert(peer.to_string(), short));
     }
 
     fn spawn_connect(self: &Arc<Self>, addrs: Vec<SocketAddr>, expect: Option<String>, auto: bool) {
@@ -242,6 +292,9 @@ impl Core {
                             core.connecting.lock().unwrap().remove(id);
                         }
                         if let Err(e) = core.clone().handle_conn(stream, *addr, true, expect.clone(), auto).await {
+                            if let Some(id) = &expect {
+                                core.set_link_error(id, &e);
+                            }
                             if auto {
                                 log::debug!("自动连接 {addr} 结束: {e:#}");
                             } else {
@@ -256,6 +309,9 @@ impl Core {
             }
             if let Some(id) = &expect {
                 core.connecting.lock().unwrap().remove(id);
+                if !connected {
+                    core.set_link_error(id, &last_err);
+                }
             }
             if !connected && !auto {
                 core.log(format!("无法连接 {:?}: {last_err:#}", addrs));
@@ -295,10 +351,11 @@ impl Core {
                 os: std::env::consts::OS.into(),
                 trusts_you: i_trust,
                 interactive: my_interactive,
+                port: self.ui(|s| s.port),
             })
             .await?;
-        let (name, os, they_trust, their_interactive) = match timeout(Duration::from_secs(10), reader.recv()).await {
-            Ok(Ok(Msg::Hello { name, os, trusts_you, interactive })) => (name, os, trusts_you, interactive),
+        let (name, os, they_trust, their_interactive, their_port) = match timeout(Duration::from_secs(10), reader.recv()).await {
+            Ok(Ok(Msg::Hello { name, os, trusts_you, interactive, port })) => (name, os, trusts_you, interactive, port),
             Ok(Ok(_)) => bail!("协议错误：缺少 Hello"),
             Ok(Err(e)) => return Err(e),
             Err(_) => bail!("等待对方信息超时"),
@@ -320,7 +377,11 @@ impl Core {
         {
             let mut conns = self.conns.lock().unwrap();
             if let Some(old) = conns.get(&peer_id) {
-                let replace = old.initiator_id == initiator_id || initiator_id < old.initiator_id;
+                // 旧连接已经没有心跳（例如对方睡眠唤醒后断开了，但本机还没超时），直接换成新的。
+                let stale = self.ui(|s| {
+                    s.connected.get(&peer_id).is_none_or(|c| c.last_seen.elapsed() > Duration::from_secs(8))
+                });
+                let replace = stale || old.initiator_id == initiator_id || initiator_id < old.initiator_id;
                 if !replace {
                     bail!("已存在到该设备的连接");
                 }
@@ -331,8 +392,17 @@ impl Core {
                 ConnHandle { conn_id, name: name.clone(), tx: tx.clone(), cancel: cancel.clone(), initiator_id },
             );
         }
+        self.backoff.lock().unwrap().remove(&peer_id);
+        if their_port != 0 {
+            self.remember_addr(&peer_id, &name, SocketAddr::new(addr.ip(), their_port));
+        }
+        let now = Instant::now();
         self.ui(|s| {
-            s.connected.insert(peer_id.clone(), ConnectedPeer { name: name.clone(), os, addr });
+            s.link_errors.remove(&peer_id);
+            s.connected.insert(
+                peer_id.clone(),
+                ConnectedPeer { name: name.clone(), os, addr, since: now, last_seen: now, rtt_ms: None },
+            );
             s.log(format!("已连接 {name} ({addr})"));
         });
 
@@ -351,6 +421,9 @@ impl Core {
             }
         };
         if still_current {
+            if let Err(e) = &res {
+                self.set_link_error(&peer_id, e);
+            }
             self.ui(|s| {
                 s.connected.remove(&peer_id);
                 s.log(format!("与 {name} 断开连接"));
@@ -430,7 +503,7 @@ impl Core {
         {
             let mut cfg = self.cfg.lock().unwrap();
             cfg.trusted.retain(|t| t.id != peer_id);
-            cfg.trusted.push(TrustedPeer { id: peer_id.to_string(), name: name.to_string() });
+            cfg.trusted.push(TrustedPeer { id: peer_id.to_string(), name: name.to_string(), last_addr: None });
             if let Err(e) = cfg.save() {
                 log::warn!("保存配置失败: {e:#}");
             }
@@ -454,9 +527,29 @@ impl Core {
         loop {
             let msg = tokio::select! {
                 _ = cancel.cancelled() => bail!("连接被替换或关闭"),
-                m = timeout(Duration::from_secs(30), reader.recv()) => m.map_err(|_| anyhow!("连接超时"))??,
+                m = timeout(DEAD_AFTER, reader.recv()) => m.map_err(|_| anyhow!("{} 秒没有收到对方的心跳，连接超时", DEAD_AFTER.as_secs()))??,
             };
+            self.ui(|s| {
+                if let Some(c) = s.connected.get_mut(peer) {
+                    c.last_seen = Instant::now();
+                }
+            });
             match msg {
+                Msg::Ping { t } => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _ = tx.send(Msg::Pong { t }).await;
+                    });
+                }
+                Msg::Pong { t } => {
+                    let rtt = now_us().saturating_sub(t) as f64 / 1000.0;
+                    self.ui(|s| {
+                        if let Some(c) = s.connected.get_mut(peer) {
+                            // 平滑一下，避免数字跳动。
+                            c.rtt_ms = Some(c.rtt_ms.map_or(rtt, |old| old * 0.7 + rtt * 0.3));
+                        }
+                    });
+                }
                 Msg::ClipText { text } => {
                     log::debug!("收到 {name} 的文本（{} 字）", text.chars().count());
                     self.ui(|s| s.remote = None);
@@ -478,7 +571,7 @@ impl Core {
                 Msg::DataEnd { req } => self.resolve(tx, req, Resp::End, true),
                 Msg::Manifest { req, entries, total } => self.resolve(tx, req, Resp::Manifest(entries, total), true),
                 Msg::ReqError { req, reason } => self.resolve(tx, req, Resp::Err(reason), true),
-                Msg::Ping | Msg::Hello { .. } | Msg::PairConfirm(_) => {}
+                Msg::Hello { .. } | Msg::PairConfirm(_) => {}
             }
         }
     }
@@ -1236,6 +1329,10 @@ impl Core {
                 self.ui(|s| s.auto_sync = v);
                 self.update_settings(|st| st.auto_sync = v);
             }
+            Command::ReconnectNow => {
+                self.backoff.lock().unwrap().clear();
+                self.auto_connect();
+            }
             Command::SetMacFilePromise(v) => {
                 self.ui(|s| s.mac_file_promise = v);
                 self.update_settings(|st| st.mac_file_promise = v);
@@ -1394,12 +1491,12 @@ async fn send_msg(tx: &mpsc::Sender<Msg>, token: &CancellationToken, msg: Msg) -
 }
 
 async fn writer_loop(mut w: SecureWriter, mut rx: mpsc::Receiver<Msg>, cancel: CancellationToken) {
-    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    let mut tick = tokio::time::interval(HEARTBEAT);
     loop {
         let msg = tokio::select! {
             _ = cancel.cancelled() => break,
             m = rx.recv() => match m { Some(m) => m, None => break },
-            _ = tick.tick() => Msg::Ping,
+            _ = tick.tick() => Msg::Ping { t: now_us() },
         };
         if let Err(e) = w.send(&msg).await {
             log::debug!("发送失败: {e:#}");
@@ -1463,7 +1560,7 @@ pub async fn run(
         });
     }
 
-    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
             c = cmds.recv() => match c {
@@ -1693,7 +1790,7 @@ mod tests {
             private_key: hex::encode(&kp.private),
             public_key: hex::encode(&kp.public),
             device_name: name.into(),
-            trusted: vec![TrustedPeer { id: hex::encode(peer_pub), name: "peer".into() }],
+            trusted: vec![TrustedPeer { id: hex::encode(peer_pub), name: "peer".into(), last_addr: None }],
             settings: Default::default(),
         }
     }
