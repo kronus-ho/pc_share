@@ -46,6 +46,58 @@ fn health_color(h: Health) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// 页面最上方：程序名 + 醒目的版本号徽标，下面是本机信息（名称、系统、IP、端口、身份）。
+fn local_info_card(ui: &mut egui::Ui, s: &Shared) {
+    let accent = Color32::from_rgb(52, 120, 220);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("PC Share").size(24.0).strong());
+        egui::Frame::new()
+            .fill(accent)
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(format!("v{}", crate::proto::APP_VERSION)).size(17.0).strong().color(Color32::WHITE));
+            })
+            .response
+            .on_hover_text("两台电脑必须使用相同版本才能连接");
+    });
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("local_info").num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                let key = |ui: &mut egui::Ui, k: &str| {
+                    ui.label(RichText::new(k).weak());
+                };
+                key(ui, "本机");
+                ui.label(RichText::new(&s.my_name).strong());
+                key(ui, "系统");
+                ui.label(RichText::new(format!("{} {}", os_label(std::env::consts::OS), std::env::consts::ARCH)).strong());
+                ui.end_row();
+
+                key(ui, "端口");
+                ui.label(RichText::new(s.port.to_string()).strong());
+                key(ui, "身份");
+                ui.label(RichText::new(&s.my_id[..s.my_id.len().min(8)]).strong().monospace())
+                    .on_hover_text(format!("本机身份公钥：{}", s.my_id));
+                ui.end_row();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("IP").weak());
+                if s.my_ips.is_empty() {
+                    ui.label(RichText::new("未检测到局域网地址").color(RED));
+                }
+                for ip in &s.my_ips {
+                    ui.label(RichText::new(ip).strong().monospace());
+                }
+            });
+        });
+}
+
 /// 页面顶部的连接状态条：大圆点 + 状态文字，每台已配对设备一行。
 fn status_banner(ui: &mut egui::Ui, sum: &LinkSummary, cmd: &UnboundedSender<Command>) {
     let col = health_color(sum.health);
@@ -83,7 +135,7 @@ fn status_banner(ui: &mut egui::Ui, sum: &LinkSummary, cmd: &UnboundedSender<Com
                 ui.label(RichText::new("在左侧“局域网设备”里点对方的“配对”，配对后会一直保持连接。").weak());
             }
             for l in &sum.links {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(30.0);
                     ui.label(RichText::new("●").color(health_color(l.health)));
                     ui.label(RichText::new(&l.name).strong());
@@ -121,15 +173,6 @@ fn open_path(p: &Path) {
     let _ = std::process::Command::new(program).arg(p).spawn();
 }
 
-fn os_label(os: &str) -> &str {
-    match os {
-        "windows" => "Windows",
-        "macos" => "macOS",
-        "linux" => "Linux",
-        other => other,
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -150,7 +193,7 @@ impl eframe::App for App {
         }
 
         // 窗口标题和任务栏图标也跟着连接状态变。
-        let title = format!("PC Share — {}", summary.text);
+        let title = format!("PC Share v{} — {}", crate::proto::APP_VERSION, summary.text);
         if title != self.shown_title {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.shown_title = title;
@@ -161,14 +204,9 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            local_info_card(ui, &s);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("PC Share");
-                ui.label(format!("本机：{}", s.my_name));
-                ui.label(RichText::new(format!("端口 {}", s.port)).weak());
-                ui.label(RichText::new(format!("身份 {}", &s.my_id[..s.my_id.len().min(8)])).weak())
-                    .on_hover_text("本机身份公钥的前 8 位");
-            });
             ui.horizontal_wrapped(|ui| {
                 let mut auto = s.auto_sync;
                 if ui.checkbox(&mut auto, "复制后自动同步").changed() {
@@ -215,7 +253,19 @@ impl eframe::App for App {
                 for (id, p) in &s.peers {
                     let trusted = s.trusted.iter().any(|(t, _)| t == id);
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}  ({})", p.name, os_label(&p.os)));
+                        ui.vertical(|ui| {
+                            ui.label(format!("{}  ({})", p.name, os_label(&p.os)));
+                            // 0.0.2 及更早的版本不广播版本号。
+                            let (ver, same) = if p.version.is_empty() {
+                                ("0.0.2 或更早的版本，需要更新".to_string(), false)
+                            } else if p.version == crate::proto::APP_VERSION {
+                                (format!("v{}", p.version), true)
+                            } else {
+                                (format!("v{}，与本机 v{} 不同，需要更新", p.version, crate::proto::APP_VERSION), false)
+                            };
+                            let ver_text = RichText::new(ver).small();
+                            ui.label(if same { ver_text.weak() } else { ver_text.color(RED) });
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(c) = s.connected.get(id) {
                                 ui.label(RichText::new("● 已连接").color(GREEN))

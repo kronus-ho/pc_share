@@ -23,6 +23,7 @@ pub fn start(core: Arc<Core>, port: u16) -> Result<ServiceDaemon> {
     props.insert("id".to_string(), core.my_id.clone());
     props.insert("name".to_string(), core.my_name.chars().take(60).collect::<String>());
     props.insert("os".to_string(), std::env::consts::OS.to_string());
+    props.insert("ver".to_string(), crate::proto::APP_VERSION.to_string());
     let info = ServiceInfo::new(SERVICE, &instance, &host, "", port, props)?.enable_addr_auto();
     mdns.register(info)?;
 
@@ -40,6 +41,7 @@ pub fn start(core: Arc<Core>, port: u16) -> Result<ServiceDaemon> {
                     }
                     let name = props.get_property_val_str("name").unwrap_or("未知设备").to_string();
                     let os = props.get_property_val_str("os").unwrap_or("").to_string();
+                    let version: String = props.get_property_val_str("ver").unwrap_or("").chars().take(32).collect();
                     let mut addrs: Vec<SocketAddr> = s
                         .addresses
                         .iter()
@@ -52,7 +54,7 @@ pub fn start(core: Arc<Core>, port: u16) -> Result<ServiceDaemon> {
                         continue;
                     }
                     names.insert(s.fullname.clone(), id.clone());
-                    core.on_discovered(id, name, os, addrs);
+                    core.on_discovered(id, name, os, version, addrs);
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     if let Some(id) = names.remove(&fullname) {

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 pub struct DiscoveredPeer {
     pub name: String,
     pub os: String,
+    /// 局域网广播里的版本号；0.0.2 及更早的版本不广播，为空。
+    pub version: String,
     pub addrs: Vec<SocketAddr>,
 }
 
@@ -16,6 +18,8 @@ pub struct DiscoveredPeer {
 pub struct ConnectedPeer {
     pub name: String,
     pub os: String,
+    pub arch: String,
+    pub version: String,
     pub addr: SocketAddr,
     pub since: Instant,
     /// 最后一次收到对方任何消息的时间。
@@ -120,6 +124,8 @@ pub struct Shared {
     pub my_name: String,
     pub my_id: String,
     pub port: u16,
+    /// 本机的局域网 IPv4 地址（每 10 秒刷新）。
+    pub my_ips: Vec<String>,
     pub peers: BTreeMap<String, DiscoveredPeer>,
     pub connected: BTreeMap<String, ConnectedPeer>,
     pub trusted: Vec<(String, String)>,
@@ -166,7 +172,14 @@ impl Shared {
                             id: id.clone(),
                             name: c.name.clone(),
                             health: Health::Good,
-                            detail: format!("{rtt}已连接 {}", human_duration(now.duration_since(c.since))),
+                            detail: format!(
+                                "v{} · {} {} · {} · {rtt}已连接 {}",
+                                c.version,
+                                os_label(&c.os),
+                                c.arch,
+                                c.addr.ip(),
+                                human_duration(now.duration_since(c.since))
+                            ),
                         }
                     }
                 }
@@ -211,6 +224,31 @@ impl Shared {
         };
         LinkSummary { health, links, text }
     }
+}
+
+pub fn os_label(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+/// 本机局域网 IPv4 地址，排除回环和链路本地地址。
+pub fn local_ipv4s() -> Vec<String> {
+    let mut ips: Vec<String> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.is_oper_up() && !i.is_loopback() && !i.is_link_local())
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(v4) => Some(v4.to_string()),
+            _ => None,
+        })
+        .collect();
+    ips.sort();
+    ips.dedup();
+    ips
 }
 
 pub fn human_duration(d: Duration) -> String {

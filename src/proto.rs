@@ -13,8 +13,55 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-/// 协议版本。不兼容的修改要改这里：版本不同的两端握手会直接失败，不会互相发错消息。
-const PROLOGUE: &[u8] = b"pc_share/3";
+/// 程序版本号（来自 Cargo.toml）。
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 协议版本。不兼容的修改要改这里。连接时双方先明文交换版本（见 `exchange_versions`），
+/// 不一致就给出明确提示；PROLOGUE 里也带上版本，保证不同协议的两端握手一定失败。
+pub const PROTO_VERSION: u8 = 4;
+const PROLOGUE: &[u8] = b"pc_share/4";
+const MAGIC: &[u8; 4] = b"PCSH";
+
+/// 对方的版本信息。
+pub struct PeerVersion {
+    pub proto: u8,
+    pub app: String,
+}
+
+/// TCP 连上后、加密握手前，双方各发一段明文：`PCSH` + 协议版本 + 程序版本号。
+/// 0.0.2 及更早的版本不发这段，可以据此识别出来。
+pub async fn exchange_versions(stream: &mut TcpStream) -> Result<PeerVersion> {
+    let app = APP_VERSION.as_bytes();
+    let mut hello = Vec::with_capacity(6 + app.len());
+    hello.extend_from_slice(MAGIC);
+    hello.push(PROTO_VERSION);
+    hello.push(app.len() as u8);
+    hello.extend_from_slice(app);
+    stream.write_all(&hello).await?;
+    stream.flush().await?;
+
+    const OLD: &str = "对方是 0.0.2 或更早的版本";
+    let read = async {
+        let mut head = [0u8; 6];
+        stream.read_exact(&mut head).await?;
+        if &head[..4] != MAGIC {
+            bail!("{OLD}");
+        }
+        let mut ver = vec![0u8; head[5] as usize];
+        stream.read_exact(&mut ver).await?;
+        Ok(PeerVersion { proto: head[4], app: String::from_utf8_lossy(&ver).chars().take(32).collect() })
+    };
+    // 旧版作为被连接方时什么都不发，只能靠超时判断。
+    let peer = match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) if e.to_string().contains(OLD) => bail!("版本不兼容：{OLD}，本机是 {APP_VERSION}，请两边使用相同版本"),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => bail!("版本不兼容：对方没有回应版本信息，可能是 0.0.2 或更早的版本，本机是 {APP_VERSION}，请两边使用相同版本"),
+    };
+    if peer.proto != PROTO_VERSION {
+        bail!("版本不兼容：对方是 {}，本机是 {APP_VERSION}，请两边使用相同版本", peer.app);
+    }
+    Ok(peer)
+}
 const MAX_NOISE_FRAME: usize = 65535;
 const TAG_LEN: usize = 16;
 const MAX_PLAIN_FRAME: usize = MAX_NOISE_FRAME - TAG_LEN;
@@ -43,7 +90,7 @@ pub enum Offer {
 pub enum Msg {
     /// `interactive = false` 表示这是后台自动重连，如果需要配对就直接放弃，不弹窗打扰用户。
     /// `port` 是发送方的监听端口，对方据此记住重连地址。
-    Hello { name: String, os: String, trusts_you: bool, interactive: bool, port: u16 },
+    Hello { name: String, os: String, arch: String, version: String, trusts_you: bool, interactive: bool, port: u16 },
     /// 数字比对的结果：true = 用户确认两边数字一致。
     PairConfirm(bool),
     /// 心跳。`t` 是发送方的本地时间戳（微秒），对方原样放进 `Pong` 返回，用来计算延迟。

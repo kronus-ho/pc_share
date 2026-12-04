@@ -187,10 +187,10 @@ impl Core {
 
     // ---------- 发现与连接 ----------
 
-    pub fn on_discovered(self: &Arc<Self>, id: String, name: String, os: String, addrs: Vec<SocketAddr>) {
+    pub fn on_discovered(self: &Arc<Self>, id: String, name: String, os: String, version: String, addrs: Vec<SocketAddr>) {
         let new = self.ui(|s| {
             let new = !s.peers.contains_key(&id);
-            s.peers.insert(id.clone(), DiscoveredPeer { name: name.clone(), os, addrs });
+            s.peers.insert(id.clone(), DiscoveredPeer { name: name.clone(), os, version, addrs });
             new
         });
         if new {
@@ -258,7 +258,9 @@ impl Core {
 
     fn set_link_error(&self, peer: &str, e: &anyhow::Error) {
         let msg = format!("{e:#}");
-        let short = if msg.contains("需要重新配对") {
+        let short = if msg.contains("版本不兼容") {
+            msg.trim_start_matches("版本不兼容：").to_string()
+        } else if msg.contains("需要重新配对") {
             "对方已取消配对，请重新配对".to_string()
         } else if msg.contains("10054") || msg.contains("reset") || msg.contains("强迫关闭") || msg.contains("early eof") || msg.contains("broken pipe") {
             "对方已断开（可能退出了程序或网络中断）".to_string()
@@ -328,6 +330,7 @@ impl Core {
         auto: bool,
     ) -> Result<()> {
         stream.set_nodelay(true)?;
+        proto::exchange_versions(&mut stream).await?;
         let hs = timeout(Duration::from_secs(10), proto::handshake(&mut stream, &self.private_key, initiator))
             .await
             .map_err(|_| anyhow!("握手超时"))??;
@@ -349,13 +352,18 @@ impl Core {
             .send(&Msg::Hello {
                 name: self.my_name.clone(),
                 os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+                version: proto::APP_VERSION.into(),
                 trusts_you: i_trust,
                 interactive: my_interactive,
                 port: self.ui(|s| s.port),
             })
             .await?;
-        let (name, os, they_trust, their_interactive, their_port) = match timeout(Duration::from_secs(10), reader.recv()).await {
-            Ok(Ok(Msg::Hello { name, os, trusts_you, interactive, port })) => (name, os, trusts_you, interactive, port),
+        let (name, os, arch, version, they_trust, their_interactive, their_port) =
+            match timeout(Duration::from_secs(10), reader.recv()).await {
+                Ok(Ok(Msg::Hello { name, os, arch, version, trusts_you, interactive, port })) => {
+                    (name, os, arch, version, trusts_you, interactive, port)
+                }
             Ok(Ok(_)) => bail!("协议错误：缺少 Hello"),
             Ok(Err(e)) => return Err(e),
             Err(_) => bail!("等待对方信息超时"),
@@ -401,7 +409,16 @@ impl Core {
             s.link_errors.remove(&peer_id);
             s.connected.insert(
                 peer_id.clone(),
-                ConnectedPeer { name: name.clone(), os, addr, since: now, last_seen: now, rtt_ms: None },
+                ConnectedPeer {
+                    name: name.clone(),
+                    os,
+                    arch: arch.chars().take(16).collect(),
+                    version: version.chars().take(32).collect(),
+                    addr,
+                    since: now,
+                    last_seen: now,
+                    rtt_ms: None,
+                },
             );
             s.log(format!("已连接 {name} ({addr})"));
         });
@@ -1522,7 +1539,22 @@ pub async fn run(
         }
     };
     let port = listener.local_addr()?.port();
-    core.ui(|s| s.port = port);
+    core.ui(|s| {
+        s.port = port;
+        s.my_ips = local_ipv4s();
+    });
+    // 网卡和 IP 可能变化（换 Wi-Fi、接网线），定期刷新界面上显示的本机地址。
+    {
+        let core = core.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                t.tick().await;
+                let ips = tokio::task::spawn_blocking(local_ipv4s).await.unwrap_or_default();
+                core.ui(|s| s.my_ips = ips);
+            }
+        });
+    }
     core.log(format!("正在监听端口 {port}"));
 
     let _mdns = match crate::discovery::start(core.clone(), port) {
@@ -1899,6 +1931,34 @@ mod tests {
         assert!(err.is_err());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn version_exchange_detects_old_peer() {
+        // 两个新版本：交换成功。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            proto::exchange_versions(&mut s).await.map(|v| v.app)
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(proto::exchange_versions(&mut c).await.unwrap().app, proto::APP_VERSION);
+        assert_eq!(server.await.unwrap().unwrap(), proto::APP_VERSION);
+
+        // 旧版本作为发起方：一上来就发 Noise 帧（2 字节长度 32 + 32 字节公钥）。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            proto::exchange_versions(&mut s).await.err().unwrap().to_string()
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut frame = vec![0u8, 32];
+        frame.extend_from_slice(&[7u8; 32]);
+        c.write_all(&frame).await.unwrap();
+        let err = server.await.unwrap();
+        assert!(err.contains("版本不兼容") && err.contains("0.0.2 或更早"), "{err}");
     }
 
     #[tokio::test]

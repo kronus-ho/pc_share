@@ -3087,7 +3087,7 @@ checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
 name = "pc_share"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3100,6 +3100,7 @@ dependencies = [
  "env_logger",
  "gethostname",
  "hex",
+ "if-addrs",
  "image",
  "log",
  "mdns-sd",
