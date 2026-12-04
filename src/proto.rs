@@ -17,8 +17,8 @@ pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 协议版本。不兼容的修改要改这里。连接时双方先明文交换版本（见 `exchange_versions`），
 /// 不一致就给出明确提示；PROLOGUE 里也带上版本，保证不同协议的两端握手一定失败。
-pub const PROTO_VERSION: u8 = 4;
-const PROLOGUE: &[u8] = b"pc_share/4";
+pub const PROTO_VERSION: u8 = 5;
+const PROLOGUE: &[u8] = b"pc_share/5";
 const MAGIC: &[u8; 4] = b"PCSH";
 
 /// 对方的版本信息。
@@ -81,7 +81,9 @@ pub struct FileEntry {
 pub enum Offer {
     Image { width: u32, height: u32 },
     /// 只有顶层条目（不遍历目录），目录的 size 为 0。
-    Files { items: Vec<FileEntry> },
+    /// `image = true`：只有一个图片文件（例如截图），接收方同时把它作为图片提供，
+    /// 这样聊天窗口等只认图片的地方也能粘贴。
+    Files { items: Vec<FileEntry>, image: bool },
 }
 
 /// 复制只发通告；粘贴时接收方才发 `Get*`/`ReadFile` 请求拉取数据。

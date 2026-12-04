@@ -30,14 +30,18 @@ const WINDOW: u64 = 4 * 1024 * 1024;
 const PIPELINE: usize = 2;
 const MAX_READ: u32 = 8 * 1024 * 1024;
 const MAX_IMAGE: u64 = 512 * 1024 * 1024;
+/// 超过这个大小的图片文件只当文件处理，不再额外提供成图片。
+const MAX_IMAGE_FILE: u64 = 64 * 1024 * 1024;
+const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff"];
 const MAX_TEXT: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 200_000;
 const MAX_TOP_ITEMS: usize = 10_000;
 const KEEP_PUBLISHED: usize = 4;
 const RESP_TIMEOUT: Duration = Duration::from_secs(30);
 /// 心跳间隔；超过 DEAD_AFTER 没收到任何消息就断开重连。
-const HEARTBEAT: Duration = Duration::from_secs(5);
-const DEAD_AFTER: Duration = Duration::from_secs(16);
+/// 断线检测要快：断线期间的复制不会送达，检测越快重连越快。
+const HEARTBEAT: Duration = Duration::from_secs(2);
+const DEAD_AFTER: Duration = Duration::from_secs(8);
 
 /// 进程内单调时钟（微秒），用于心跳往返计时。
 fn now_us() -> u64 {
@@ -58,7 +62,8 @@ struct ConnHandle {
 enum Published {
     Image { width: usize, height: usize, rgba: Vec<u8>, png: OnceCell<Arc<Vec<u8>>> },
     /// 目录在对方第一次粘贴时才遍历。
-    Files { roots: Vec<PathBuf>, manifest: OnceCell<Arc<LocalManifest>> },
+    /// `png`：单个图片文件被对方当作图片粘贴时，转成的 PNG（只转一次）。
+    Files { roots: Vec<PathBuf>, manifest: OnceCell<Arc<LocalManifest>>, png: OnceCell<Arc<Vec<u8>>> },
 }
 
 struct LocalManifest {
@@ -86,11 +91,11 @@ enum Resp {
 }
 
 /// 粘贴到哪里。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum PullDest {
     /// 放进目录，重名时自动改名。
     IntoDir(PathBuf),
     /// 只取一个顶层条目，写到指定路径（macOS 文件承诺）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Item { top: String, path: PathBuf },
 }
 
@@ -120,7 +125,6 @@ pub struct Core {
     remote_offers: Mutex<VecDeque<(Key, String, Offer)>>,
     manifests: Mutex<HashMap<Key, Arc<RemoteManifest>>>,
     images: Mutex<HashMap<Key, Arc<Vec<u8>>>>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     staging: Mutex<HashMap<Key, watch::Receiver<StageResult>>>,
     clip: std::sync::mpsc::Sender<ClipCmd>,
     next_id: AtomicU64,
@@ -387,7 +391,7 @@ impl Core {
             if let Some(old) = conns.get(&peer_id) {
                 // 旧连接已经没有心跳（例如对方睡眠唤醒后断开了，但本机还没超时），直接换成新的。
                 let stale = self.ui(|s| {
-                    s.connected.get(&peer_id).is_none_or(|c| c.last_seen.elapsed() > Duration::from_secs(8))
+                    s.connected.get(&peer_id).is_none_or(|c| c.last_seen.elapsed() > UNSTABLE_AFTER)
                 });
                 let replace = stale || old.initiator_id == initiator_id || initiator_id < old.initiator_id;
                 if !replace {
@@ -638,15 +642,16 @@ impl Core {
 
     fn on_remote_offer(self: &Arc<Self>, peer: &str, name: &str, id: u64, offer: Offer) {
         let offer = match offer {
-            Offer::Files { items } => {
+            Offer::Files { items, image } => {
                 if items.is_empty() || items.len() > MAX_TOP_ITEMS {
                     return;
                 }
+                let image = image && items.len() == 1;
                 let items = items
                     .into_iter()
                     .map(|e| FileEntry { path: sanitize_component(&e.path), ..e })
                     .collect();
-                Offer::Files { items }
+                Offer::Files { items, image }
             }
             o @ Offer::Image { .. } => o,
         };
@@ -682,7 +687,7 @@ impl Core {
 
     // ---------- 本机复制：只登记并通告 ----------
 
-    async fn on_local_clip(self: &Arc<Self>, ev: ClipEvent) {
+    pub(crate) async fn on_local_clip(self: &Arc<Self>, ev: ClipEvent) {
         let auto = self.ui(|s| s.auto_sync);
         if !auto && !ev.forced {
             return;
@@ -721,9 +726,15 @@ impl Core {
                 if items.is_empty() {
                     return;
                 }
+                // 单个图片文件（例如截图）：对方也能把它当图片粘贴到聊天窗口。
+                let image = roots.len() == 1
+                    && items.len() == 1
+                    && !items[0].is_dir
+                    && items[0].size <= MAX_IMAGE_FILE
+                    && is_image_file(&roots[0]);
                 let id = self.new_id();
-                self.publish(id, Published::Files { roots, manifest: OnceCell::new() });
-                let offer = Offer::Files { items };
+                self.publish(id, Published::Files { roots, manifest: OnceCell::new(), png: OnceCell::new() });
+                let offer = Offer::Files { items, image };
                 let desc = describe_offer(&offer);
                 (Box::new(move || Msg::ClipOffer { id, offer: offer.clone() }), Some(desc))
             }
@@ -801,22 +812,27 @@ impl Core {
                 }
                 Msg::GetImage { id, .. } => {
                     let Some(p) = self.published(id) else { bail!("内容已过期（对方之后又复制了别的内容）") };
-                    let Published::Image { width, height, png, .. } = &*p else { bail!("内容类型不符") };
-                    let (w, h) = (*width, *height);
-                    let png = png
+                    let (png_cell, title) = match &*p {
+                        Published::Image { width, height, png, .. } => (png, format!("图片 {width}×{height}")),
+                        Published::Files { roots, png, .. } if roots.len() == 1 && is_image_file(&roots[0]) => {
+                            let name = roots[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            (png, format!("图片 {name}"))
+                        }
+                        _ => bail!("内容类型不符"),
+                    };
+                    let png = png_cell
                         .get_or_try_init(|| {
                             let p = p.clone();
                             async move {
                                 tokio::task::spawn_blocking(move || match &*p {
                                     Published::Image { width, height, rgba, .. } => encode_png(*width, *height, rgba).map(Arc::new),
-                                    _ => unreachable!(),
+                                    Published::Files { roots, .. } => image_file_to_png(&roots[0]).map(Arc::new),
                                 })
                                 .await?
                             }
                         })
                         .await?
                         .clone();
-                    let title = format!("图片 {w}×{h}");
                     let token = self.begin_transfer(&peer, &name, id, Direction::Send, title, png.len() as u64, conn_id);
                     let token = token.child_token();
                     self.serving.lock().unwrap().insert(skey.clone(), token.clone());
@@ -1107,7 +1123,6 @@ impl Core {
     }
 
     /// macOS“先下载再粘贴”：下载到临时目录。多次调用共享同一次下载。
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn stage(self: &Arc<Self>, peer: &str, id: u64) -> watch::Receiver<StageResult> {
         let key = (peer.to_string(), id);
         let mut map = self.staging.lock().unwrap();
@@ -1129,7 +1144,6 @@ impl Core {
     }
 
     /// 在非 tokio 线程上等待暂存完成，最多等 `wait`。
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn stage_blocking(self: &Arc<Self>, peer: &str, id: u64, wait: Duration) -> Result<Vec<PathBuf>> {
         let rx = self.stage(peer, id);
         let mut waiter = rx.clone();
@@ -1624,9 +1638,15 @@ fn top_of(path: &str) -> &str {
 pub fn describe_offer(o: &Offer) -> String {
     match o {
         Offer::Image { width, height } => format!("图片 {width}×{height}"),
-        Offer::Files { items } => {
+        Offer::Files { items, image } => {
             let head = &items[0].path;
-            let kind = if items[0].is_dir { "文件夹" } else { "文件" };
+            let kind = if items[0].is_dir {
+                "文件夹"
+            } else if *image {
+                "图片文件"
+            } else {
+                "文件"
+            };
             if items.len() == 1 {
                 if items[0].is_dir { format!("{kind} {head}") } else { format!("{kind} {head}（{}）", human_bytes(items[0].size)) }
             } else {
@@ -1634,6 +1654,26 @@ pub fn describe_offer(o: &Offer) -> String {
             }
         }
     }
+}
+
+fn is_image_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// 读取图片文件并转成 PNG。本身就是 PNG 的原样返回。
+fn image_file_to_png(p: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(p).with_context(|| format!("无法访问 {}", p.display()))?;
+    if meta.len() > MAX_IMAGE_FILE {
+        bail!("图片文件过大");
+    }
+    let bytes = std::fs::read(p).with_context(|| format!("无法读取 {}", p.display()))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(bytes);
+    }
+    let img = image::load_from_memory(&bytes).with_context(|| format!("无法解码图片 {}", p.display()))?.to_rgba8();
+    encode_png(img.width() as usize, img.height() as usize, img.as_raw())
 }
 
 fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
@@ -1777,7 +1817,6 @@ fn sanitize_component(c: &str) -> String {
     if s.is_empty() || s == "." || s == ".." { "_".to_string() } else { s }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn unique_dir(base: &Path) -> PathBuf {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
     unique_path(&base.join(stamp))
@@ -1798,7 +1837,7 @@ fn unique_path(p: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::state::Shared;
 
@@ -1825,6 +1864,41 @@ mod tests {
             trusted: vec![TrustedPeer { id: hex::encode(peer_pub), name: "peer".into(), last_addr: None }],
             settings: Default::default(),
         }
+    }
+
+    /// 两个已配对、已连接的 Core（A、B），以及 B 收到的剪贴板命令。
+    pub(crate) async fn connected_pair() -> (Arc<Core>, Arc<Core>, std::sync::mpsc::Receiver<ClipCmd>) {
+        let params: snow::params::NoiseParams = proto::NOISE_PARAMS.parse().unwrap();
+        let ka = snow::Builder::new(params.clone()).generate_keypair().unwrap();
+        let kb = snow::Builder::new(params).generate_keypair().unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let mk = |name: &str, me: &snow::Keypair, other: &snow::Keypair| {
+            let (ctx, crx) = std::sync::mpsc::channel();
+            let shared = Arc::new(Mutex::new(Shared { auto_sync: true, ..Default::default() }));
+            (Core::new(make_cfg(name, me, &other.public), shared, ctx, rt.clone()).unwrap(), crx)
+        };
+        let (a, _a_clip) = mk("A", &ka, &kb);
+        let (b, b_clip) = mk("B", &kb, &ka);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b2 = b.clone();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = b2.handle_conn(s, peer, false, None, false).await;
+        });
+        let a2 = a.clone();
+        let b_id = b.my_id.clone();
+        tokio::spawn(async move {
+            let s = TcpStream::connect(addr).await.unwrap();
+            let _ = a2.handle_conn(s, addr, true, Some(b_id), false).await;
+        });
+        for _ in 0..200 {
+            if a.conn_info(&b.my_id).is_some() && b.conn_info(&a.my_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (a, b, b_clip)
     }
 
     /// 两个已配对的 Core 通过本机 TCP 互连，验证“复制只通告、粘贴才传输”的完整流程。
@@ -1921,11 +1995,44 @@ mod tests {
         let png = b.fetch_image(&a.my_id, remote.id).await.unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!((img.width(), img.height()), (64, 32));
-        assert_eq!(img.into_raw(), rgba);
+        assert_eq!(img.into_raw(), rgba.clone());
+
+        // 单个图片文件（截图）：通告里带 image 标记，对方既能当文件粘贴，也能当图片取。
+        let shot = root.join("截图.jpg");
+        image::RgbaImage::from_raw(64, 32, rgba.clone())
+            .map(image::DynamicImage::ImageRgba8)
+            .unwrap()
+            .to_rgb8()
+            .save(&shot)
+            .unwrap();
+        a.on_local_clip(ClipEvent { content: ClipContent::Files(vec![shot.clone()]), forced: false }).await;
+        let remote = loop {
+            match b_clip.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ClipCmd::SetRemote(r) => break r,
+                _ => continue,
+            }
+        };
+        assert!(matches!(remote.offer, Offer::Files { image: true, .. }));
+        let png = b.fetch_image(&a.my_id, remote.id).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let img = image::load_from_memory(&png).unwrap();
+        assert_eq!((img.width(), img.height()), (64, 32));
+        let tops = b.pull_files(&a.my_id, remote.id, PullDest::IntoDir(root.join("dest_img"))).await.unwrap();
+        assert_eq!(std::fs::read(&tops[0]).unwrap(), std::fs::read(&shot).unwrap());
+
+        // 普通文件不带 image 标记。
+        a.on_local_clip(ClipEvent { content: ClipContent::Files(vec![src.join("big.bin")]), forced: false }).await;
+        let remote2 = loop {
+            match b_clip.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ClipCmd::SetRemote(r) => break r,
+                _ => continue,
+            }
+        };
+        assert!(matches!(remote2.offer, Offer::Files { image: false, .. }));
 
         // 旧内容过期后请求会得到明确的错误。
         for _ in 0..KEEP_PUBLISHED {
-            a.publish(a.new_id(), Published::Files { roots: vec![], manifest: OnceCell::new() });
+            a.publish(a.new_id(), Published::Files { roots: vec![], manifest: OnceCell::new(), png: OnceCell::new() });
         }
         let err = b.pull_files(&a.my_id, remote.id - 1, PullDest::IntoDir(dest.join("x"))).await;
         assert!(err.is_err());

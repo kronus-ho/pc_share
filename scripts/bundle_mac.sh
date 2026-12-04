@@ -29,6 +29,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppSleepDisabled</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>用于在局域网内发现其他电脑并同步剪贴板。</string>
   <key>NSBonjourServices</key><array><string>_pcshare._tcp</string></array>
 </dict>

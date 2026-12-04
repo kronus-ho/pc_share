@@ -28,8 +28,8 @@ pub struct ConnectedPeer {
     pub rtt_ms: Option<f64>,
 }
 
-/// 超过这么久没收到对方的消息，就认为连接不稳定（心跳每 5 秒一次）。
-pub const UNSTABLE_AFTER: Duration = Duration::from_secs(12);
+/// 超过这么久没收到对方的消息，就认为连接不稳定（心跳每 2 秒一次）。
+pub const UNSTABLE_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {

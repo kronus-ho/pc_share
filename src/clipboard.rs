@@ -75,7 +75,9 @@ fn run(rx: Receiver<ClipCmd>, events: UnboundedSender<ClipEvent>, shared: Arc<Mu
     let mut own = u64::MAX;
     let is_own = |c: u64, own: u64| c == own || platform::is_own(c);
     loop {
-        match platform::next_cmd(&rx) {
+        // 剪贴板一变就立即返回（Windows 每 15 ms、macOS 每 50 ms 检查一次计数），不必等满 300 ms。
+        let wake_on_change = (watch && !platform::busy()).then_some(last);
+        match platform::next_cmd(&rx, wake_on_change) {
             Ok(ClipCmd::SetText(t)) => {
                 if let Err(e) = set_text(&mut cb, &t) {
                     log(format!("写入剪贴板失败: {e}"));
@@ -117,7 +119,7 @@ fn run(rx: Receiver<ClipCmd>, events: UnboundedSender<ClipEvent>, shared: Arc<Mu
                     continue;
                 }
                 // 复制方往往分几次写入多种格式，稍等它写完再读。
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(80));
                 last = platform::change_count();
                 // 不能读自己的占位：读取会触发向对方拉取数据。
                 if is_own(last, own) {
@@ -195,7 +197,7 @@ mod platform {
     pub fn set_remote(_: RemoteClip, _: bool) -> anyhow::Result<()> {
         anyhow::bail!("此平台不支持")
     }
-    pub fn next_cmd(rx: &Receiver<ClipCmd>) -> Result<ClipCmd, RecvTimeoutError> {
+    pub fn next_cmd(rx: &Receiver<ClipCmd>, _wake_on_change: Option<u64>) -> Result<ClipCmd, RecvTimeoutError> {
         rx.recv_timeout(Duration::from_millis(300))
     }
 }

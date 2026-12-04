@@ -2,6 +2,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.0.4] - 2026-12-04
+
+### 修复
+
+- 从 Mac 复制的截图文件在 Windows 上只能粘贴到资源管理器，不能粘贴到聊天窗口。原因是 0.0.2 起 Windows 剪贴板里只有“虚拟文件”，只有资源管理器认识。现在：
+  - 同时提供普通文件格式（`CF_HDROP`）。微信、QQ 等聊天软件来取时，先把文件下载到临时目录再交给它（总大小 300 MB 以内）。资源管理器仍然边传边写、显示进度。
+  - 复制单个图片文件（png、jpg、gif、bmp、webp、tiff）时，对方还能把它当图片粘贴，在 Windows 和 macOS 上都有效。
+- 复制后对方要过好几秒才能粘贴到新内容：
+  - 剪贴板一变化就立即读取（以前每 300 毫秒检查一次）。
+  - macOS 关闭了 App Nap。程序在后台或窗口隐藏时，系统会把定时器推迟好几秒，复制和写入剪贴板都会被拖慢。
+  - 心跳从 5 秒改成 2 秒，断线检测从 16 秒缩短到 8 秒，断线后能更快重连。
+- Windows 的剪贴板历史（Win+V）和剪贴板管理工具不再读取对方的占位，以前它们一读取就会触发传输。
+
+### 变更
+
+- 协议版本升级，0.0.4 不能和 0.0.3 及更早的版本连接，两台电脑都要更新。
+
 ## [0.0.3] - 2026-12-04
 
 ### 新增
@@ -53,6 +70,7 @@
 - 剪贴板里同时有文字和图片时，只同步文字。
 - 粘贴到 Windows 时，路径超过 260 个字符的文件会被跳过。
 
+[0.0.4]: https://github.com/kronus-ho/pc_share/releases/tag/v0.0.4
 [0.0.3]: https://github.com/kronus-ho/pc_share/releases/tag/v0.0.3
 [0.0.2]: https://github.com/kronus-ho/pc_share/releases/tag/v0.0.2
 [0.0.1]: https://github.com/kronus-ho/pc_share/releases/tag/v0.0.1

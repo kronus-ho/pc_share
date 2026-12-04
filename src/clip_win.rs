@@ -57,8 +57,15 @@ pub fn busy() -> bool {
     false
 }
 
-/// 剪贴板的所有者窗口属于本进程（OLE 剪贴板窗口），说明内容是我们放的占位。
+/// 占位里带的私有格式。任何 PC Share 实例看到它都不会当成本机复制再发出去。
+const MARKER: windows_core::PCWSTR = w!("PCShare.RemotePlaceholder");
+
+/// 剪贴板内容是 PC Share 放的占位（本进程或同一台电脑上的其他实例）。
 pub fn is_own(_count: u64) -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    if unsafe { IsClipboardFormatAvailable(register(MARKER) as u32) }.is_ok() {
+        return true;
+    }
     unsafe {
         let Ok(owner) = GetClipboardOwner() else { return false };
         if owner.is_invalid() {
@@ -71,7 +78,8 @@ pub fn is_own(_count: u64) -> bool {
 }
 
 /// 一边等待命令，一边处理窗口消息（OLE 的跨进程调用靠消息送达）。
-pub fn next_cmd(rx: &Receiver<ClipCmd>) -> Result<ClipCmd, RecvTimeoutError> {
+/// `wake_on_change`：剪贴板计数不再等于它时立即返回 Timeout，让调用方马上读取新内容。
+pub fn next_cmd(rx: &Receiver<ClipCmd>, wake_on_change: Option<u64>) -> Result<ClipCmd, RecvTimeoutError> {
     let deadline = Instant::now() + Duration::from_millis(300);
     loop {
         pump();
@@ -79,6 +87,9 @@ pub fn next_cmd(rx: &Receiver<ClipCmd>) -> Result<ClipCmd, RecvTimeoutError> {
             Ok(c) => return Ok(c),
             Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(TryRecvError::Empty) => {}
+        }
+        if wake_on_change.is_some_and(|last| change_count() != last) {
+            return Err(RecvTimeoutError::Timeout);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -115,6 +126,79 @@ pub fn clear_remote() {
     CURRENT.with(|c| c.borrow_mut().take());
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{ClipContent, ClipEvent};
+
+    fn get(obj: &IDataObject, cf: u16, tymed: u32) -> windows_core::Result<Vec<u8>> {
+        let f = fmt(cf, tymed);
+        unsafe {
+            let m = obj.GetData(&f)?;
+            assert_eq!(m.tymed, TYMED_HGLOBAL.0 as u32);
+            let h = m.u.hGlobal;
+            let size = windows::Win32::System::Memory::GlobalSize(h);
+            let p = GlobalLock(h) as *const u8;
+            let v = std::slice::from_raw_parts(p, size).to_vec();
+            let _ = GlobalUnlock(h);
+            Ok(v)
+        }
+    }
+
+    /// 不经过系统剪贴板，直接调用占位对象，验证聊天软件会用到的 CF_HDROP 和 CF_DIB。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn placeholder_offers_hdrop_and_dib() {
+        let staging = std::env::temp_dir().join(format!("pcshare-win-{}", std::process::id()));
+        unsafe { std::env::set_var("PCSHARE_CONFIG_DIR", &staging) };
+        let (a, b, b_clip) = crate::net::tests::connected_pair().await;
+
+        let shot = staging.join("src").join("截图.png");
+        std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+        let rgba: Vec<u8> = (0..(40 * 20 * 4)).map(|i| (i * 7 % 256) as u8).collect();
+        image::RgbaImage::from_raw(40, 20, rgba).unwrap().save(&shot).unwrap();
+        a.on_local_clip(ClipEvent { content: ClipContent::Files(vec![shot.clone()]), forced: false }).await;
+        let remote = loop {
+            match b_clip.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ClipCmd::SetRemote(r) => break r,
+                _ => continue,
+            }
+        };
+        let _ = &b;
+
+        // OLE 对象的方法会阻塞等待网络，放到普通线程里调用（不能在 tokio 工作线程里 block_on）。
+        let shot2 = shot.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let obj: IDataObject = RemoteData::new(remote).into();
+            let cf_marker = register(MARKER);
+            assert_eq!(unsafe { obj.QueryGetData(&fmt(CF_HDROP, TYMED_HGLOBAL.0 as u32)) }, S_OK);
+            assert_eq!(unsafe { obj.QueryGetData(&fmt(CF_DIB.0, TYMED_HGLOBAL.0 as u32)) }, S_OK);
+            assert_eq!(unsafe { obj.QueryGetData(&fmt(cf_marker, TYMED_HGLOBAL.0 as u32)) }, S_OK);
+
+            // CF_HDROP：DROPFILES 头 + UTF-16 路径，路径指向下载好的本地文件。
+            let drop = get(&obj, CF_HDROP, TYMED_HGLOBAL.0 as u32).unwrap();
+            assert_eq!(u32::from_le_bytes(drop[0..4].try_into().unwrap()), 20);
+            assert_eq!(u32::from_le_bytes(drop[16..20].try_into().unwrap()), 1);
+            let wide: Vec<u16> = drop[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let first: String = String::from_utf16(&wide[..wide.iter().position(|&c| c == 0).unwrap()]).unwrap();
+            let local = std::path::PathBuf::from(&first);
+            assert!(local.ends_with("截图.png"), "{first}");
+            assert_eq!(std::fs::read(&local).unwrap(), std::fs::read(&shot2).unwrap());
+
+            // CF_DIB：40 字节 BITMAPINFOHEADER + 40×20 的 32 位像素。
+            let dib = get(&obj, CF_DIB.0, TYMED_HGLOBAL.0 as u32).unwrap();
+            assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+            assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 40);
+            assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 20);
+            assert!(dib.len() >= 40 + 40 * 20 * 4);
+            first
+        })
+        .await
+        .unwrap();
+        log::info!("CF_HDROP -> {res}");
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+}
+
 fn fmt(cf: u16, tymed: u32) -> FORMATETC {
     FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed }
 }
@@ -141,10 +225,39 @@ fn fail(r: &RemoteClip, what: &str, e: impl std::fmt::Display) -> windows_core::
     E_FAIL.into()
 }
 
-/// FORMATETC 含裸指针 `ptd`；我们的 ptd 恒为空，可以安全地跨线程共享。
+// FORMATETC 含裸指针 `ptd`；我们的 ptd 恒为空，可以安全地跨线程共享。
 struct Formats(Vec<FORMATETC>);
 unsafe impl Send for Formats {}
 unsafe impl Sync for Formats {}
+
+/// 用 CF_HDROP（普通文件路径）粘贴时，要先把文件完整下载到临时目录，期间粘贴的程序会卡住。
+/// 超过这个大小就不提供 CF_HDROP，请用户粘贴到资源管理器（虚拟文件，边传边写，有进度）。
+const MAX_HDROP_TOTAL: u64 = 300 * 1024 * 1024;
+const CF_HDROP: u16 = 15;
+
+/// 资源管理器同时看到 CF_HDROP 和虚拟文件时会优先用 CF_HDROP，那样就失去边传边写和进度窗口。
+/// 所以前台是资源管理器（包括桌面）时不提供 CF_HDROP；聊天软件等其他程序只认 CF_HDROP，给它们提供。
+fn caller_is_explorer() -> bool {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows_core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+    }
+}
 
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct RemoteData {
@@ -154,6 +267,10 @@ struct RemoteData {
     cf_contents: u16,
     cf_effect: u16,
     cf_png: u16,
+    /// 让剪贴板历史（Win+V）和剪贴板管理工具忽略这个占位，否则它们一读取就会触发传输。
+    cf_no_monitor: u16,
+    cf_no_history: u16,
+    cf_no_cloud: u16,
     /// 清单和“描述符序号 → 清单序号”的映射（路径过长的条目被跳过）。
     manifest: Mutex<Option<(Arc<RemoteManifest>, Vec<usize>)>>,
     async_mode: AtomicBool,
@@ -166,15 +283,33 @@ impl RemoteData {
         let cf_contents = register(CFSTR_FILECONTENTS);
         let cf_effect = register(CFSTR_PREFERREDDROPEFFECT);
         let cf_png = register(w!("PNG"));
+        let cf_no_monitor = register(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let cf_no_history = register(w!("CanIncludeInClipboardHistory"));
+        let cf_no_cloud = register(w!("CanUploadToCloudClipboard"));
         let hg = TYMED_HGLOBAL.0 as u32;
-        let formats = match r.offer {
-            Offer::Files { .. } => vec![
-                fmt(cf_desc, hg),
-                fmt(cf_contents, TYMED_ISTREAM.0 as u32 | hg),
-                fmt(cf_effect, hg),
-            ],
+        let mut formats = match &r.offer {
+            Offer::Files { image, .. } => {
+                let mut f = vec![
+                    fmt(cf_desc, hg),
+                    fmt(cf_contents, TYMED_ISTREAM.0 as u32 | hg),
+                    fmt(cf_effect, hg),
+                    fmt(CF_HDROP, hg),
+                ];
+                // 截图之类的单个图片文件：聊天窗口、浏览器等可以直接当图片粘贴。
+                if *image {
+                    f.push(fmt(cf_png, hg));
+                    f.push(fmt(CF_DIB.0, hg));
+                }
+                f
+            }
             Offer::Image { .. } => vec![fmt(cf_png, hg), fmt(CF_DIB.0, hg)],
         };
+        formats.extend([
+            fmt(cf_no_monitor, hg),
+            fmt(cf_no_history, hg),
+            fmt(cf_no_cloud, hg),
+            fmt(register(MARKER), hg),
+        ]);
         RemoteData {
             r,
             formats: Formats(formats),
@@ -182,6 +317,9 @@ impl RemoteData {
             cf_contents,
             cf_effect,
             cf_png,
+            cf_no_monitor,
+            cf_no_history,
+            cf_no_cloud,
             manifest: Mutex::new(None),
             async_mode: AtomicBool::new(true),
             in_op: AtomicBool::new(false),
@@ -258,6 +396,35 @@ impl RemoteData {
         Err(DV_E_TYMED.into())
     }
 
+    /// CF_HDROP：先把文件下载到临时目录，再把本地路径交给粘贴的程序（聊天软件等）。
+    fn hdrop(&self) -> windows_core::Result<STGMEDIUM> {
+        let (m, _) = self.manifest()?;
+        if m.total > MAX_HDROP_TOTAL {
+            self.r.core.log(format!(
+                "内容较大（{}），这个程序只能粘贴本地文件，需要先完整下载。请粘贴到资源管理器，或用“粘贴到文件夹…”",
+                crate::state::human_bytes(m.total)
+            ));
+            return Err(DV_E_FORMATETC.into());
+        }
+        let core = &self.r.core;
+        let paths = core
+            .stage_blocking(&self.r.peer, self.r.id, Duration::from_secs(300))
+            .map_err(|e| fail(&self.r, "下载文件", e))?;
+        // DROPFILES 头（20 字节）后面跟以 0 结尾的 UTF-16 路径，最后再多一个 0。
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        buf.extend_from_slice(&[0u8; 8]); // pt
+        buf.extend_from_slice(&0u32.to_le_bytes()); // fNC
+        buf.extend_from_slice(&1u32.to_le_bytes()); // fWide
+        for p in &paths {
+            for u in p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)) {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&[0, 0]);
+        hglobal(&buf)
+    }
+
     fn image(&self, dib: bool) -> windows_core::Result<STGMEDIUM> {
         let core = &self.r.core;
         let png = core.rt.block_on(core.fetch_image(&self.r.peer, self.r.id)).map_err(|e| fail(&self.r, "获取图片", e))?;
@@ -318,6 +485,14 @@ impl IDataObject_Impl for RemoteData_Impl {
             self.image(false)
         } else if cf == CF_DIB.0 {
             self.image(true)
+        } else if cf == CF_HDROP {
+            self.hdrop()
+        } else if cf == self.cf_no_monitor {
+            hglobal(&[0])
+        } else if cf == self.cf_no_history || cf == self.cf_no_cloud {
+            hglobal(&0u32.to_le_bytes())
+        } else if cf == register(MARKER) {
+            hglobal(&[1])
         } else {
             Err(DV_E_FORMATETC.into())
         }
@@ -329,6 +504,9 @@ impl IDataObject_Impl for RemoteData_Impl {
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
         let Some(f) = (unsafe { pformatetc.as_ref() }) else { return E_POINTER };
+        if f.cfFormat == CF_HDROP && caller_is_explorer() {
+            return DV_E_FORMATETC;
+        }
         let r = match self.formats.0.iter().find(|x| x.cfFormat == f.cfFormat) {
             Some(x) if f.tymed & x.tymed != 0 => S_OK,
             Some(_) => DV_E_TYMED,
@@ -351,7 +529,10 @@ impl IDataObject_Impl for RemoteData_Impl {
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows_core::Result<IEnumFORMATETC> {
         if dwdirection == DATADIR_GET.0 as u32 {
-            unsafe { SHCreateStdEnumFmtEtc(&self.formats.0) }
+            let explorer = caller_is_explorer();
+            let list: Vec<FORMATETC> =
+                self.formats.0.iter().filter(|f| !(explorer && f.cfFormat == CF_HDROP)).copied().collect();
+            unsafe { SHCreateStdEnumFmtEtc(&list) }
         } else {
             Err(E_NOTIMPL.into())
         }

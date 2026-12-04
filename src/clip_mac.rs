@@ -41,7 +41,18 @@ thread_local! {
     static KEEP: RefCell<Vec<Retained<NSObject>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn init() {}
+/// 关闭 App Nap。窗口隐藏或在后台时，macOS 会把程序的定时器推迟好几秒，
+/// 剪贴板变化就要过很久才被发现、对方复制的内容也要过很久才写进剪贴板。
+pub fn init() {
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo};
+    let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        &NSString::from_str("PC Share 需要实时同步剪贴板"),
+    );
+    // 活动持续到进程结束。
+    std::mem::forget(token);
+}
+
 pub fn uninit() {}
 
 pub fn change_count() -> u64 {
@@ -56,8 +67,18 @@ pub fn is_own(count: u64) -> bool {
     OWN_COUNT.load(Ordering::SeqCst) == count as i64
 }
 
-pub fn next_cmd(rx: &Receiver<ClipCmd>) -> Result<ClipCmd, RecvTimeoutError> {
-    rx.recv_timeout(Duration::from_millis(300))
+/// `wake_on_change`：剪贴板计数变化时立即返回 Timeout。changeCount 很便宜，每 50 ms 查一次。
+pub fn next_cmd(rx: &Receiver<ClipCmd>, wake_on_change: Option<u64>) -> Result<ClipCmd, RecvTimeoutError> {
+    for _ in 0..6 {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            other => return other,
+        }
+        if wake_on_change.is_some_and(|last| change_count() != last) {
+            return Err(RecvTimeoutError::Timeout);
+        }
+    }
+    Err(RecvTimeoutError::Timeout)
 }
 
 pub fn clear_remote() {
@@ -90,7 +111,7 @@ fn write_remote(mtm: MainThreadMarker, r: &RemoteClip, file_promise: bool) -> an
             objects.push(ProtocolObject::from_retained(item));
             keep.push(provider.into_super());
         }
-        Offer::Files { items } if file_promise => {
+        Offer::Files { items, .. } if file_promise => {
             for (index, it) in items.iter().enumerate() {
                 let delegate = PromiseDelegate::new(mtm, r.clone(), index);
                 let uti = NSString::from_str(if it.is_dir { "public.folder" } else { "public.data" });
@@ -103,11 +124,16 @@ fn write_remote(mtm: MainThreadMarker, r: &RemoteClip, file_promise: bool) -> an
                 keep.push(delegate.into_super());
             }
         }
-        Offer::Files { items } => {
+        Offer::Files { items, image } => {
             for index in 0..items.len() {
                 let provider = DataProvider::new(r.clone(), Kind::File(index));
                 let item = NSPasteboardItem::new();
-                let types = unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) };
+                // 单个图片文件：Finder 取文件，聊天软件等取图片。
+                let types = if *image {
+                    unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF]) }
+                } else {
+                    unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) }
+                };
                 item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types);
                 objects.push(ProtocolObject::from_retained(item));
                 keep.push(provider.into_super());
@@ -165,7 +191,9 @@ impl DataProvider {
 /// 在主线程上被调用；这里阻塞等待数据（图片通常很快，文件最多等 STAGE_WAIT）。
 fn provide(iv: &ProviderIvars, item: &NSPasteboardItem, ty: &NSPasteboardType) -> anyhow::Result<()> {
     let core = &iv.r.core;
-    match iv.kind {
+    let wants_image = ty.isEqualToString(unsafe { NSPasteboardTypePNG }) || ty.isEqualToString(unsafe { NSPasteboardTypeTIFF });
+    let kind = if wants_image { Kind::Image } else { iv.kind };
+    match kind {
         Kind::Image => {
             let png = core.rt.block_on(core.fetch_image(&iv.r.peer, iv.r.id))?;
             let bytes: Vec<u8> = if ty.isEqualToString(unsafe { NSPasteboardTypeTIFF }) {
@@ -179,7 +207,7 @@ fn provide(iv: &ProviderIvars, item: &NSPasteboardItem, ty: &NSPasteboardType) -
             item.setData_forType(&NSData::with_bytes(&bytes), ty);
         }
         Kind::File(index) => {
-            let Offer::Files { items } = &iv.r.offer else { return Ok(()) };
+            let Offer::Files { items, .. } = &iv.r.offer else { return Ok(()) };
             let paths = core.stage_blocking(&iv.r.peer, iv.r.id, STAGE_WAIT)?;
             let want = &items[index].path;
             let path: PathBuf = paths
@@ -258,7 +286,7 @@ impl PromiseDelegate {
     fn top_name(&self) -> String {
         let iv = self.ivars();
         match &iv.r.offer {
-            Offer::Files { items } => items.get(iv.index).map(|e| e.path.clone()).unwrap_or_default(),
+            Offer::Files { items, .. } => items.get(iv.index).map(|e| e.path.clone()).unwrap_or_default(),
             _ => String::new(),
         }
     }
